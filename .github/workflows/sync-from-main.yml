@@ -58,10 +58,12 @@ jobs:
           set -euo pipefail
           version="${INPUT_VERSION:-}"
           if [[ -z "$version" ]]; then
-            # 只认 vX.Y.Z 形态的稳定 Release，避开 toolchain-* 之类的辅助 release
+            # 只认 vX.Y.Z 形态的稳定 Release，避开 toolchain-* 之类的辅助 release。
+            # 允许裸 X.Y.Z：主仓若把标签填成 1.0.55（漏了 v），这里也要能认，
+            # 否则 Release 明明发出来了，本仓却报「未验收」——那是假绿，查起来很绕。
             tag="$(gh api "repos/$UPSTREAM_REPO/releases?per_page=50" \
               --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' \
-              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
+              | grep -E '^v?[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
             version="${tag#v}"
           fi
           if [[ -z "$version" ]]; then
@@ -70,6 +72,21 @@ jobs:
             exit 0
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          # 标签形态两种都认：优先 vX.Y.Z（主仓默认），退化到裸 X.Y.Z。
+          # 下面所有步骤都用解析出来的 tag，不再自己拼 v$version。
+          tag=""
+          for candidate in "v$version" "$version"; do
+            if gh api "repos/$UPSTREAM_REPO/releases/tags/$candidate" --jq '.tag_name' > /dev/null 2>&1; then
+              tag="$candidate"
+              break
+            fi
+          done
+          if [[ -z "$tag" ]]; then
+            echo "主仓没有 v$version 或 $version 的 Release，跳过（版本号没发版，或标签形态不对）" >> "$GITHUB_STEP_SUMMARY"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
           if git rev-parse -q --verify "refs/tags/market-$version" > /dev/null; then
             echo "market-$version 已存在，本版本已同步" >> "$GITHUB_STEP_SUMMARY"
             echo "skip=true" >> "$GITHUB_OUTPUT"
@@ -78,24 +95,25 @@ jobs:
           # 验收门禁：只有带 acceptance.json 的 Release 才允许进市场。
           # acceptance.json 由真机验收通过后手动上传（内容见 docs/SOP-上游跟踪与发版.md）。
           # 判定口径对齐上游：先发 Release 供内测安装，验收通过再对外分发。
-          if ! gh api "repos/$UPSTREAM_REPO/releases/tags/v$version" --jq '.assets[].name' 2>/dev/null \
+          if ! gh api "repos/$UPSTREAM_REPO/releases/tags/$tag" --jq '.assets[].name' 2>/dev/null \
               | grep -qx 'acceptance.json'; then
-            echo "v$version 未验收（Release 缺 acceptance.json），本次不收录；验收后重跑或等下一次 tick" >> "$GITHUB_STEP_SUMMARY"
+            echo "$tag 未验收（Release 缺 acceptance.json），本次不收录；验收后重跑或等下一次 tick" >> "$GITHUB_STEP_SUMMARY"
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "skip=false" >> "$GITHUB_OUTPUT"
-          echo "目标版本：$version（已验收）"
+          echo "目标版本：$version（标签 $tag，已验收）"
 
       - name: 下载主仓 Release 资产
         if: steps.resolve.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.resolve.outputs.version }}
+          TAG: ${{ steps.resolve.outputs.tag }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/assets"
-          gh release download "v$VERSION" --repo "$UPSTREAM_REPO" --dir "$RUNNER_TEMP/assets" \
+          gh release download "$TAG" --repo "$UPSTREAM_REPO" --dir "$RUNNER_TEMP/assets" \
             --pattern 'Shijie_Mobile_*-universal.apk' \
             --pattern '*.koreplugin' \
             --pattern 'versions.json'
@@ -105,6 +123,7 @@ jobs:
         if: steps.resolve.outputs.skip != 'true'
         env:
           VERSION: ${{ steps.resolve.outputs.version }}
+          TAG: ${{ steps.resolve.outputs.tag }}
         run: |
           set -euo pipefail
           # publish-market.py 期望 <plugins_dir>/<pid>/<abi>/<pid>-<abi>.koreplugin
@@ -130,10 +149,10 @@ jobs:
             exit 1
           fi
           # 发布脚本与本次 Release 同一提交，避免脚本与产物版本错配
-          curl -fsSL "https://raw.githubusercontent.com/$UPSTREAM_REPO/v${VERSION}/tools/publish-market.py" \
+          curl -fsSL "https://raw.githubusercontent.com/$UPSTREAM_REPO/${TAG}/tools/publish-market.py" \
             -o "$RUNNER_TEMP/publish-market.py"
           # 新组件的展示信息：catalog 里还没有的组件靠它补条目，否则市场里只会显示组件标识
-          curl -fsSL "https://raw.githubusercontent.com/$UPSTREAM_REPO/v${VERSION}/tools/plugin-api/components.json" \
+          curl -fsSL "https://raw.githubusercontent.com/$UPSTREAM_REPO/${TAG}/tools/plugin-api/components.json" \
             -o "$RUNNER_TEMP/components.json"
           echo "APK：$(basename "$apk")"
           echo "插件包：$(find "$RUNNER_TEMP/plugins" -name '*.koreplugin' | wc -l) 个"
@@ -208,6 +227,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.resolve.outputs.version }}
+          TAG: ${{ steps.resolve.outputs.tag }}
         run: |
           set -euo pipefail
           tag="market-${VERSION}"
@@ -219,7 +239,7 @@ jobs:
           {
             echo "视界插件市场 ${VERSION}"
             echo
-            echo "对应主仓 Release：https://github.com/${UPSTREAM_REPO}/releases/tag/v${VERSION}"
+            echo "对应主仓 Release：https://github.com/${UPSTREAM_REPO}/releases/tag/${TAG}"
             echo
             echo '```'
             grep -E '^\s+\*|^asset:' "$RUNNER_TEMP/publish.log" || true
